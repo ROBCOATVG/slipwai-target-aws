@@ -572,10 +572,11 @@ def configure_with_forge(decision: dict, variables: dict[str, str], secret_value
             secrets_by_hand.append(name)
         elif code:
             raise Failure(f"scripts/forge.py set-secret {name}: {reason}")
-        else:
-            print(f"+ {repository}: secret {name} (value withheld)", file=sys.stderr)
     if by_hand or secrets_by_hand:
-        print_for_a_person(by_hand, secrets_by_hand, "this forge keeps no variables or secrets")
+        # Named from the constants rather than from the values' own mapping: only a name is printed, and
+        # the line that prints it never holds anything a secret was read into.
+        print_for_a_person(by_hand, [known for known in (*SECRETS, *AUTH0_SECRETS) if known in secrets_by_hand],
+                           "this forge keeps no variables or secrets")
     for environment in ENVIRONMENTS:
         code, _, reason = forge("ensure-environment", environment, "--branch", DEPLOY_BRANCH)
         if code == NOT_HERE:
