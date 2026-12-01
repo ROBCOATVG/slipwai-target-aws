@@ -6,7 +6,7 @@ Two OpenTofu stacks, and two scripts the Makefile hands the production verbs to.
 |---|---|---|
 | `bootstrap/` | The state bucket, the pipeline's identity (a deploy role, and either a GitHub OIDC trust or an IAM user that may only assume that role), and one image repository per service. Its own state is committed here, encrypted. | `make bootstrap` — a person, once, with administrator credentials; again when a service is added. |
 | `service/` | Everything an environment is: one ECS service per application on Fargate, deployed blue/green behind its own load balancer and CloudFront distribution, and whatever the answers asked for — the database, the user pools, the site. `staging` and `production` are workspaces over this one directory. | The pipeline, on every push to `main`. `make deploy ENV=…` runs the same code path from a laptop. |
-| `../scripts/bootstrap.py` | What `make bootstrap` runs: reads the forge from the remote, applies `bootstrap/`, writes the outputs to the repository as variables and secrets. `--plan` says what it would do. | `make bootstrap`. |
+| `../scripts/bootstrap.py` | What `make bootstrap` runs: asks the forge through `scripts/forge.py` (or, in a project without one, reads it from the remote), applies `bootstrap/`, writes the outputs to the repository as variables and secrets. `--plan` says what it would do. | `make bootstrap`. |
 | `../scripts/deploy.py` | `push`, `smoke-image`, `deploy`, `rollback`, `promote`, `migrate`, `smoke`, `url` — the verbs behind the other production targets. | Whatever runs `make`. |
 
 `docs/deployment.md` draws what these stacks provision for the project's own services, and is regenerated with
@@ -84,6 +84,17 @@ Re-applying the stack is `make bootstrap`, run by hand with the passphrase.
 Everything it needs is the table above. `make bootstrap REPOSITORY=owner/name FORGE=github|gitea|none`
 overrides what it reads from the remote; `scripts/bootstrap.py --plan` prints its decisions and changes
 nothing.
+
+**How it asks the forge.** Where the project has `scripts/forge.py` — the script the chosen forge package
+ships, recorded as `"forge"` in `project.json` — every forge call goes through it and this target speaks no
+forge's API itself: `describe` says which forge and whether its pipelines sign in with OIDC or a stored key,
+`oidc-subject` the subject prefix the trust names, `set-variable` and `set-secret` (the value on stdin)
+write step 4, `ensure-environment` the environments — skipped, with a warning where OIDC is in use, on a
+forge that has none — and `ensure-repo --private` creates the repository `./init` pushes to. `make promote`
+is its `dispatch`. `FORGE=` must agree with `describe`, or be `none`. A project made before forges were
+packages has no `scripts/forge.py` and keeps exactly what is described below: `gh` on GitHub, the REST API
+and `GITEA_TOKEN` on Gitea. `FORGE=none` asks no forge on either path and prints the variables and secrets
+for a person to set. The GitHub OIDC provider, its reuse and the bootstrap state stay this target's.
 
 What it does, in order:
 
@@ -177,7 +188,8 @@ make promote                                  # ask the forge to deploy producti
 Production is the pipeline's to deploy; `make deploy ENV=production` exists so the code path is one, not so
 that it is used. `make promote` is the exception that proves it: it applies nothing itself, it asks the
 forge to start `production.yml`, and the runner does the apply with the deploy role. It needs no AWS
-credentials — on GitHub it uses `gh`, on Gitea a `GITEA_TOKEN` with write access — and `make promote
+credentials — it asks `scripts/forge.py dispatch production.yml` where the project has one; without it, on
+GitHub it uses `gh`, on Gitea a `GITEA_TOKEN` with write access — and `make promote
 COMMIT=<sha>` promotes a specific release staging has run, rather than the newest.
 
 ## Feature flags

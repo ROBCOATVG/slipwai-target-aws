@@ -22,7 +22,9 @@ failure reads as the command that failed.
 `deploy`, `rollback`, `migrate` and `url` need `TOFU_STATE_BUCKET` and `AWS_REGION` in the environment — the
 identifiers the bootstrap stack printed — and AWS credentials the way any AWS tool finds them. `promote`
 needs neither: it asks the forge to run `.github/workflows/production.yml`, and the runner does the work
-with the deploy role, which is why promoting from a laptop is not the same as applying from one.
+with the deploy role, which is why promoting from a laptop is not the same as applying from one. Where the
+project has `scripts/forge.py`, the script its forge package ships, that is what is asked (`dispatch`); a
+project made before forges were packages keeps `gh workflow run` on GitHub and the REST API on Gitea.
 """
 from __future__ import annotations
 
@@ -657,8 +659,54 @@ def promoting(arguments: list[str]) -> None:
     print(matched[0])
 
 
+# The script the project's forge package ships, and the contract this script speaks to it in.
+FORGE_CONTRACT = 1
+# `scripts/forge.py`'s "this forge does not do that".
+NOT_HERE = 3
+
+
+def forge_script() -> Path:
+    return ROOT / "scripts/forge.py"
+
+
+def forge(verb: str, *arguments: str) -> tuple[int, object, str]:
+    """Run `scripts/forge.py <verb>` from the project's root: (exit code, the JSON it printed, its reason)."""
+    print("+ scripts/forge.py", " ".join([verb, *arguments]), file=sys.stderr, flush=True)
+    result = subprocess.run(
+        [sys.executable, str(forge_script()), verb, *arguments], cwd=ROOT, input="", text=True, capture_output=True,
+    )
+    lines = result.stderr.strip().splitlines()
+    if result.returncode == 0:
+        if lines:
+            print(result.stderr.rstrip(), file=sys.stderr)
+        try:
+            return 0, json.loads(result.stdout or "{}"), ""
+        except ValueError as error:
+            raise Failure(f"scripts/forge.py {verb} printed something that is not JSON: update the forge "
+                          "package (`slipwai forge install`)") from error
+    reason = lines[-1] if lines else f"exited {result.returncode}"
+    if result.returncode == 2:
+        raise Failure(f"scripts/forge.py does not take `{verb}` as this target asks it ({reason}): update the "
+                      "forge package (`slipwai forge install`)")
+    return result.returncode, None, reason
+
+
+def described() -> dict:
+    """`describe`, its contract checked first. No network."""
+    code, said, reason = forge("describe")
+    if code != 0 or not isinstance(said, dict):
+        raise Failure(f"scripts/forge.py describe: {reason or 'printed no description'}")
+    if said.get("contract") != FORGE_CONTRACT:
+        raise Failure(f"scripts/forge.py speaks forge contract {said.get('contract')!r} and this target speaks "
+                      f"{FORGE_CONTRACT}: install a target and a forge made for the same contract")
+    return said
+
+
 def origin() -> tuple[str, str, str]:
     """The forge this repository is on, as (kind, api, owner/name), from the `origin` remote.
+
+    Where the project has `scripts/forge.py` this is its `describe`. Otherwise — a project made before
+    forges were packages — it is read here, as below.
 
     The same reading `scripts/bootstrap.py` makes of the same remote, deliberately: two scripts in this
     directory that disagreed about which forge a repository is on would be worse than either being wrong.
@@ -667,6 +715,9 @@ def origin() -> tuple[str, str, str]:
     would send a token somewhere nobody named. The API is HTTP whatever the remote's scheme is, so an
     `ssh://` remote is read over https; if that address is not the forge, the refusal below names it.
     """
+    if forge_script().is_file():
+        said = described()
+        return str(said.get("forge")), str(said.get("api") or ""), str(said.get("repository") or "")
     url = run(["git", "remote", "get-url", "origin"], capture=True, cwd=ROOT).strip()
     # Both spellings a remote comes in: scp-like (`git@host:owner/name.git`) and a URL.
     if "://" in url:
@@ -708,7 +759,15 @@ def promote(arguments: list[str]) -> None:
             "staging has no release recorded, so there is nothing to promote. Push to main and let the "
             "pipeline deploy staging first."
         )
-    if kind == "github":
+    if forge_script().is_file():
+        command = [PROMOTION_WORKFLOW, "--ref", "main"] + (["--input", f"commit={wanted}"] if wanted else [])
+        code, _, reason = forge("dispatch", *command)
+        if code == NOT_HERE:
+            raise Failure(f"{kind} cannot start a workflow from here: start {PROMOTION_WORKFLOW} from its Actions "
+                          "tab, with the commit as its input if you are naming one")
+        if code:
+            raise Failure(f"scripts/forge.py dispatch {PROMOTION_WORKFLOW}: {reason}")
+    elif kind == "github":
         which("gh")
         command = ["gh", "workflow", "run", PROMOTION_WORKFLOW, "--repo", repository]
         if wanted:
@@ -730,8 +789,8 @@ def promote(arguments: list[str]) -> None:
 
 
 def dispatch(api: str, repository: str, token: str, inputs: dict[str, str]) -> None:
-    """Start `production.yml` on a Gitea-shaped forge. `main` is the ref the workflow is read from; what it
-    deploys is decided inside the run, not by this."""
+    """Start `production.yml` on a Gitea-shaped forge, in a project with no `scripts/forge.py`. `main` is the
+    ref the workflow is read from; what it deploys is decided inside the run, not by this."""
     address = f"{api}/repos/{repository}/actions/workflows/{PROMOTION_WORKFLOW}/dispatches"
     body = json.dumps({"ref": "main", "inputs": inputs}).encode()
     request = urllib.request.Request(

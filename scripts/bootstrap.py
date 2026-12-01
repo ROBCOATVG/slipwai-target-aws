@@ -42,11 +42,21 @@ What it decides for you, and how:
   `/<project>/bootstrap/state-passphrase`, a SecureString that only a signed-in identity allowed
   `ssm:GetParameter` on it can read; otherwise a new one is generated for a first run, printed once, and
   kept there by the apply. Keep the printed copy too: an account that is closed takes the parameter with it.
-- **The repository's configuration**: variables (identifiers) and, on a forge without OIDC, secrets (the key),
-  written with `gh` on GitHub and the REST API on Gitea (`GITEA_TOKEN`, or `--token`). On GitHub it also
-  creates the `staging` and `production` environments the deploy workflows name, each deployable from `main`
-  and nothing else: the deploy role trusts the subject a job in an environment carries, and that subject
-  names no branch, so the branch is said here instead (`ensure_environments`).
+- **The repository's configuration**: variables (identifiers) and, on a forge without OIDC, secrets (the key).
+  On GitHub it also creates the `staging` and `production` environments the deploy workflows name, each
+  deployable from `main` and nothing else: the deploy role trusts the subject a job in an environment
+  carries, and that subject names no branch, so the branch is said here instead (`ensure_environments`).
+
+**How the forge is asked.** Where the project has `scripts/forge.py` — the script its forge package ships,
+chosen once and recorded in `project.json` — every forge call is that script's: `describe` says which forge
+and whether a pipeline there signs in with OIDC (`identity`), `oidc-subject` says the subject prefix the
+trust names, `set-variable` and `set-secret` (the value on stdin, never in argv) write the configuration,
+`ensure-environment` the two environments — where the forge answers "not here" (exit 3), nothing holds them
+to `main` and the run says so — and `ensure-repo --private` makes the repository `push` pushes to. Nothing
+in this file speaks a forge's API on that path. A project with no `scripts/forge.py`, made before forges
+were packages, keeps the code it was given: `gh` on GitHub and the REST API on Gitea (`GITEA_TOKEN`, or
+`--token`), under "The forge, without scripts/forge.py" below. `FORGE=none` on either path asks no forge
+and prints the variables for a person to set.
 """
 from __future__ import annotations
 
@@ -117,6 +127,16 @@ ENVIRONMENTS = ("staging", "production")
 DEPLOY_BRANCH = "main"
 
 
+# The forge contract this script speaks to `scripts/forge.py` in: its verbs, its JSON and its exit codes. A
+# forge script describing another contract is refused before anything is asked of it.
+FORGE_CONTRACT = 1
+# `describe`'s `identity`, as the bootstrap stack's `deploy_with` names the same choice.
+IDENTITIES = {"oidc": "oidc", "stored": "access-key"}
+# What `scripts/forge.py` exits with when the forge does not do what it was asked: a step to skip, not a
+# failure — the way environments are skipped on a forge that has none.
+NOT_HERE = 3
+
+
 # Every request to the forge names itself. The default `Python-urllib/3.x` agent is a banned signature on
 # proxies that front a self-hosted forge — Cloudflare answers 403 with a body of `error code: 1010` before
 # the forge sees the request at all — and that refusal looks exactly like a bad token until the body is read.
@@ -163,6 +183,8 @@ def parse_remote(url: str) -> tuple[str, str, str]:
 
 def decide(args: argparse.Namespace) -> dict:
     """Everything the run depends on, worked out before anything is touched."""
+    if forge_script().is_file() and args.forge != "none":
+        return decide_with_forge(args)
     url = remote_url()
     if args.repository:
         repository, scheme, host = args.repository, "https", "github.com"
@@ -182,6 +204,37 @@ def decide(args: argparse.Namespace) -> dict:
         "forge": forge,
         "forge_api": f"{scheme}://{host}/api/v1",
         "deploy_with": "oidc" if forge == "github" else "access-key",
+        "region": region(ask=not args.plan),
+        "auto_promote": auto_promote(args.auto_promote, ask=not args.plan),
+    }
+
+
+def decide_with_forge(args: argparse.Namespace) -> dict:
+    """`decide`, where the project's `scripts/forge.py` says which forge this is and how a pipeline there
+    signs in. `describe` asks no network, so `--plan` can say it too."""
+    said = describe()
+    repository = str(said.get("repository") or "")
+    if args.repository and args.repository != repository:
+        raise Failure(
+            f"scripts/forge.py speaks for {repository or 'the origin remote'}, and REPOSITORY= names "
+            f"{args.repository}: point `origin` at {args.repository} (`git remote set-url origin <url>`), or "
+            "drop REPOSITORY="
+        )
+    if args.forge and args.forge != said.get("forge"):
+        raise Failure(
+            f"FORGE={args.forge} was asked for, and this project's scripts/forge.py is {said.get('forge')!r}'s: "
+            f"choose the forge with `slipwai forge use {args.forge}`, or drop FORGE= (FORGE=none asks no forge)"
+        )
+    identity = said.get("identity")
+    if identity not in IDENTITIES:
+        raise Failure(f"scripts/forge.py describes its identity as {identity!r}, not oidc or stored: update the "
+                      "forge package (`slipwai forge install`) and run again")
+    return {
+        "repository": repository,
+        "forge": str(said.get("forge")),
+        "forge_api": str(said.get("api") or ""),
+        "forge_script": said,
+        "deploy_with": IDENTITIES[identity],
         "region": region(ask=not args.plan),
         "auto_promote": auto_promote(args.auto_promote, ask=not args.plan),
     }
@@ -420,7 +473,155 @@ def check_permissions(identity: dict, deploy_with: str, creating_provider: bool 
         )
 
 
-# ── The forge ──────────────────────────────────────────────────────────────────────────────────────────
+# ── The forge, through scripts/forge.py ────────────────────────────────────────────────────────────────
+
+
+def forge_script() -> Path:
+    """The script the project's forge package ships. Its presence is the whole test: a project made before
+    forges were packages has none, and takes the code below the next heading, unchanged."""
+    return ROOT / "scripts/forge.py"
+
+
+def forge(verb: str, *arguments: str, stdin: str = "") -> tuple[int, object, str]:
+    """Run `scripts/forge.py <verb>` from the project's root: (exit code, the JSON it printed, its reason).
+
+    A secret goes in on stdin and nowhere else, so it is never in this process's argv, nor in the line
+    printed for the command. stdin is always a pipe, so a verb with nothing to read cannot read the
+    terminal. Exit 2 is a forge script that does not know the verb as this target asks it — one older than
+    the contract — and that is said here, once, rather than at every caller.
+    """
+    print("+ scripts/forge.py", " ".join([verb, *arguments]), file=sys.stderr, flush=True)
+    result = subprocess.run(
+        [sys.executable, str(forge_script()), verb, *arguments],
+        cwd=ROOT, input=stdin, text=True, capture_output=True,
+    )
+    lines = result.stderr.strip().splitlines()
+    if result.returncode == 0:
+        if result.stderr.strip():
+            print(result.stderr.rstrip(), file=sys.stderr)
+        try:
+            return 0, json.loads(result.stdout or "{}"), ""
+        except ValueError as error:
+            raise Failure(f"scripts/forge.py {verb} printed something that is not JSON: update the forge "
+                          "package (`slipwai forge install`) and run again") from error
+    reason = lines[-1] if lines else f"exited {result.returncode}"
+    if result.returncode == 2:
+        raise Failure(f"scripts/forge.py does not take `{verb}` as this target asks it ({reason}): update the "
+                      "forge package (`slipwai forge install`) and run again")
+    return result.returncode, None, reason
+
+
+def describe() -> dict:
+    """`describe`: which forge, which repository, how a pipeline there signs in. No network. Its `contract`
+    is read before anything else, because a target and a forge are two packages with no keel between them."""
+    code, said, reason = forge("describe")
+    if code != 0 or not isinstance(said, dict):
+        raise Failure(f"scripts/forge.py describe: {reason or 'printed no description'}")
+    if said.get("contract") != FORGE_CONTRACT:
+        raise Failure(
+            f"scripts/forge.py speaks forge contract {said.get('contract')!r} and this target speaks "
+            f"{FORGE_CONTRACT}: install a target and a forge made for the same contract, then run again"
+        )
+    return said
+
+
+def forge_subject_prefix(repository: str) -> str:
+    """`oidc-subject`'s prefix: what the forge will put at the head of the `sub` claim of this repository's
+    tokens — `repo:owner/name`, or the immutable `repo:owner@<id>/name@<id>` form an organisation can turn on.
+
+    The trust in `infra/bootstrap` is GitHub's issuer and nobody else's, and stays that way here, so a forge
+    that federates under another issuer is refused before the apply rather than given a trust its tokens
+    cannot meet. A forge that cannot say falls back to the name form, and says so, as GitHub's lookup did.
+    """
+    default = f"repo:{repository}"
+    code, said, reason = forge("oidc-subject")
+    if code != 0 or not isinstance(said, dict):
+        print(f"! the forge could not say {repository}'s OIDC subject prefix ({reason}); trusting {default}. If "
+              "the pipeline cannot assume the deploy role, run `python3 scripts/forge.py oidc-subject` and "
+              "run again.", file=sys.stderr)
+        return default
+    issuer = str(said.get("issuer") or "").removeprefix("https://").rstrip("/")
+    if issuer and issuer != GITHUB_ISSUER:
+        raise Failure(
+            f"the forge issues OIDC tokens as {said.get('issuer')}, and this target trusts {GITHUB_ISSUER} "
+            "alone: bootstrap with a stored key instead (`make bootstrap FORGE=none`, then set what it prints)"
+        )
+    prefix = str(said.get("subject_prefix") or "") or default
+    if prefix != default:
+        print(f"+ the forge issues tokens for {repository} as {prefix}; the trust names that", file=sys.stderr)
+    return prefix
+
+
+def configure_with_forge(decision: dict, variables: dict[str, str], secret_values: dict[str, str]) -> None:
+    """Write the configuration with `set-variable` and `set-secret`, and the two environments with
+    `ensure-environment`. A forge that keeps no variables or secrets (exit 3) has them printed for a person
+    instead; one with no environments is skipped, and where the pipeline signs in with OIDC the run says
+    what that leaves unguarded."""
+    repository = decision["repository"]
+    by_hand: dict[str, str] = {}
+    secrets_by_hand: list[str] = []
+    for name, value in variables.items():
+        code, _, reason = forge("set-variable", name, value)
+        if code == NOT_HERE:
+            by_hand[name] = value
+        elif code:
+            raise Failure(f"scripts/forge.py set-variable {name}: {reason}")
+    for name, value in secret_values.items():
+        code, _, reason = forge("set-secret", name, stdin=value)
+        if code == NOT_HERE:
+            secrets_by_hand.append(name)
+        elif code:
+            raise Failure(f"scripts/forge.py set-secret {name}: {reason}")
+        else:
+            print(f"+ {repository}: secret {name} (value withheld)", file=sys.stderr)
+    if by_hand or secrets_by_hand:
+        print_for_a_person(by_hand, secrets_by_hand, "this forge keeps no variables or secrets")
+    for environment in ENVIRONMENTS:
+        code, _, reason = forge("ensure-environment", environment, "--branch", DEPLOY_BRANCH)
+        if code == NOT_HERE:
+            if decision["deploy_with"] == "oidc":
+                print(f"! {decision['forge']} has no environments, so nothing there holds {environment} to "
+                      f"{DEPLOY_BRANCH}: the deploy role trusts `…:environment:{environment}` from {repository}, "
+                      "and a job on any branch can claim it.", file=sys.stderr)
+            continue
+        if code:
+            # Reported and not raised, as `ensure_environments` does: the account is bootstrapped by now.
+            print(f"! could not configure the {environment} environment of {repository}: {reason}.\n"
+                  f"  Until it deploys from {DEPLOY_BRANCH} only, a job on any branch can claim it. Set it by "
+                  "hand in the forge's settings, or fix what the line above names and run again.", file=sys.stderr)
+            continue
+        print(f"+ {repository}: environment {environment} deploys from {DEPLOY_BRANCH} only", file=sys.stderr)
+
+
+def push_with_forge(url: str) -> None:
+    """`push`, where the forge package makes the repository: `ensure-repo --private`, then `git push`."""
+    code, said, reason = forge("ensure-repo", "--private", "--remote", url)
+    if code == NOT_HERE:
+        raise Failure(f"this forge does not create repositories: create {url}, private, and run again")
+    if code:
+        raise Failure(f"scripts/forge.py ensure-repo: {reason}")
+    if isinstance(said, dict) and said.get("created"):
+        print(f"+ created {said.get('repository') or url} (private)", file=sys.stderr)
+    if remote_url() is None:
+        run(["git", "remote", "add", "origin", url])
+    run(["git", "push", "-u", "origin", "main"])
+
+
+def print_for_a_person(variables: dict[str, str], secret_names, why: str) -> None:
+    print(f"\n{why}; set these on yours:", file=sys.stderr)
+    for name, value in variables.items():
+        print(f"  variable {name} = {value}")
+    for name in secret_names:
+        where = (f"from `tofu -chdir=infra/bootstrap output -raw {SECRETS[name]}`" if name in SECRETS
+                 else "the value you gave")
+        print(f"  secret   {name} = ({where})")
+
+
+# ── The forge, without scripts/forge.py ────────────────────────────────────────────────────────────────
+#
+# The legacy path: a project made before forges were packages has no `scripts/forge.py`, and keeps exactly
+# what it was given — `gh` on GitHub, the REST API on Gitea. Nothing is added here; it goes when the schema
+# that stops such projects does.
 
 
 def github_subject_prefix(repository: str) -> str:
@@ -653,6 +854,9 @@ def fetch_json(api: str, token: str, path: str) -> str:
 
 def push(url: str, token: str | None) -> None:
     """Make `url` this repository's `origin` — creating it on the forge if need be — and push `main`."""
+    if forge_script().is_file():
+        push_with_forge(url)
+        return
     scheme, host, repository = parse_remote(url)
     ensure_repository(scheme, host, repository, token)
     if remote_url() is None:
@@ -665,7 +869,11 @@ def push(url: str, token: str | None) -> None:
 
 def plan(decision: dict) -> None:
     key = decision["deploy_with"] == "access-key"
-    where = "via the gh CLI" if decision["forge"] == "github" else decision["forge_api"]
+    asked = decision.get("forge_script")
+    if asked:
+        where = f"asked through scripts/forge.py, {decision['forge_api'] or 'no API'}"
+    else:
+        where = "via the gh CLI" if decision["forge"] == "github" else decision["forge_api"]
     print(f"repository   {decision['repository']} on {decision['forge']} ({where})")
     print(f"region       {decision['region'] or '(unset: export AWS_REGION, or `aws configure set region`)'}")
     print(f"pipeline     {'signs in with an OIDC token; no credential is stored' if not key else 'signs in with an IAM user key, stored as repository secrets, and assumes the deploy role'}")
@@ -676,7 +884,13 @@ def plan(decision: dict) -> None:
         else "staging on every green push; production only when `make promote` says so"
     ))
     print("configure    variables " + ", ".join([*VARIABLES, PROMOTE_VARIABLE]) + (" and secrets " + ", ".join(SECRETS) if key else ""))
-    if decision["forge"] == "github":
+    if asked:
+        if "environments" in (asked.get("capabilities") or []):
+            print("environments " + " and ".join(ENVIRONMENTS) + f", each deploying from {DEPLOY_BRANCH} only")
+        elif not key:
+            print(f"environments none on {decision['forge']}: nothing there holds staging and production to "
+                  f"{DEPLOY_BRANCH}")
+    elif decision["forge"] == "github":
         print("environments " + " and ".join(ENVIRONMENTS) + f", each deploying from {DEPLOY_BRANCH} only")
     print("passphrase   " + (
         "TF_VAR_state_passphrase, as set" if os.environ.get("TF_VAR_state_passphrase")
@@ -710,7 +924,10 @@ def bootstrap(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
     env["TF_VAR_state_passphrase"] = phrase
-    subject_prefix = github_subject_prefix(decision["repository"]) if decision["forge"] == "github" else ""
+    if decision.get("forge_script"):
+        subject_prefix = forge_subject_prefix(decision["repository"]) if decision["deploy_with"] == "oidc" else ""
+    else:
+        subject_prefix = github_subject_prefix(decision["repository"]) if decision["forge"] == "github" else ""
     run(["tofu", f"-chdir={STACK}", "init", "-input=false"], env=env)
     # After `init` and with the passphrase in the environment, because the one question this answers that
     # the CLI cannot — does this project's own state hold the provider — is read from the encrypted state.
@@ -730,7 +947,9 @@ def bootstrap(args: argparse.Namespace) -> None:
         given = auth0_credentials(ask=True)
         variables.update({name: given[name] for name in AUTH0_VARIABLES})
         secret_values.update({name: given[name] for name in AUTH0_SECRETS})
-    if decision["forge"] == "github":
+    if decision.get("forge_script"):
+        configure_with_forge(decision, variables, secret_values)
+    elif decision["forge"] == "github":
         configure_github(decision["repository"], variables, secret_values)
     elif decision["forge"] == "gitea":
         configure_gitea(decision["forge_api"], decision["repository"], args.token or os.environ.get("GITEA_TOKEN"), variables, secret_values)
@@ -767,7 +986,11 @@ def main(argv: list[str]) -> int:
         return 0
     parser = argparse.ArgumentParser(prog="scripts/bootstrap.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--repository", help="owner/name on the forge (default: from the origin remote)")
-    parser.add_argument("--forge", choices=["github", "gitea", "none"], help="default: from the remote's host")
+    parser.add_argument(
+        "--forge", choices=["github", "gitea", "none"],
+        help="default: what scripts/forge.py describes, else the remote's host; `none` asks no forge and prints "
+             "the variables",
+    )
     parser.add_argument("--token", help="a Gitea token with repository write access (default: GITEA_TOKEN)")
     parser.add_argument(
         "--auto-promote", choices=list(PROMOTE_CHOICES),
@@ -776,6 +999,10 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--plan", action="store_true", help="say what would be done and change nothing")
     args = parser.parse_args(argv)
+    if args.token and forge_script().is_file():
+        # The forge script reads its token from the environment its manifest names, never from argv; a
+        # token given the old way is handed on that way rather than refused.
+        os.environ["GITEA_TOKEN"] = args.token
     try:
         bootstrap(args)
     except Failure as failure:
