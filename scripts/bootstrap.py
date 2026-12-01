@@ -559,7 +559,7 @@ def configure_with_forge(decision: dict, variables: dict[str, str], secret_value
     what that leaves unguarded."""
     repository = decision["repository"]
     by_hand: dict[str, str] = {}
-    secrets_by_hand: list[str] = []
+    kept_by_hand: list[str] = []
     for name, value in variables.items():
         code, _, reason = forge("set-variable", name, value)
         if code == NOT_HERE:
@@ -569,13 +569,13 @@ def configure_with_forge(decision: dict, variables: dict[str, str], secret_value
     for name, value in secret_values.items():
         code, _, reason = forge("set-secret", name, stdin=value)
         if code == NOT_HERE:
-            secrets_by_hand.append(name)
+            kept_by_hand.append(name)
         elif code:
             raise Failure(f"scripts/forge.py set-secret {name}: {reason}")
-    if by_hand or secrets_by_hand:
+    if by_hand or kept_by_hand:
         # Named from the constants rather than from the values' own mapping: only a name is printed, and
         # the line that prints it never holds anything a secret was read into.
-        print_for_a_person(by_hand, [known for known in (*SECRETS, *AUTH0_SECRETS) if known in secrets_by_hand],
+        print_for_a_person(by_hand, [known for known in (*SECRETS, *AUTH0_SECRETS) if known in kept_by_hand],
                            "this forge keeps no variables or secrets")
     for environment in ENVIRONMENTS:
         code, _, reason = forge("ensure-environment", environment, "--branch", DEPLOY_BRANCH)
@@ -608,11 +608,11 @@ def push_with_forge(url: str) -> None:
     run(["git", "push", "-u", "origin", "main"])
 
 
-def print_for_a_person(variables: dict[str, str], secret_names, why: str) -> None:
+def print_for_a_person(variables: dict[str, str], names, why: str) -> None:
     print(f"\n{why}; set these on yours:", file=sys.stderr)
     for name, value in variables.items():
         print(f"  variable {name} = {value}")
-    for name in secret_names:
+    for name in names:
         where = "from `tofu -chdir=infra/bootstrap output`" if name in SECRETS else "the value you gave"
         print(f"  secret   {name} = ({where})")
 
