@@ -613,8 +613,7 @@ def print_for_a_person(variables: dict[str, str], secret_names, why: str) -> Non
     for name, value in variables.items():
         print(f"  variable {name} = {value}")
     for name in secret_names:
-        where = (f"from `tofu -chdir=infra/bootstrap output -raw {SECRETS[name]}`" if name in SECRETS
-                 else "the value you gave")
+        where = "from `tofu -chdir=infra/bootstrap output`" if name in SECRETS else "the value you gave"
         print(f"  secret   {name} = ({where})")
 
 
